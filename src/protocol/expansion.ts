@@ -143,22 +143,44 @@ export function buildExpansionUserMessage(request: ExpansionRequest): string {
 }
 
 /**
+ * 从回复文本中按优先级提取可解析的 JSON 对象：先检查代码围栏（自后向前），再回退到首尾大括号切片
+ * @param reply - 模型回复原文
+ * @returns 解析出的 JSON 值；全部候选均失败时为 undefined
+ */
+function extractJsonObject(reply: string): unknown {
+  const fenced = [...reply.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  for (let index = fenced.length - 1; index >= 0; index--) {
+    const body = fenced[index]?.[1]?.trim();
+    if (!body) continue;
+    const start = body.indexOf("{");
+    const end = body.lastIndexOf("}");
+    if (start < 0 || end <= start) continue;
+    try {
+      return JSON.parse(body.slice(start, end + 1));
+    } catch {
+      // 尝试更早的围栏块或回退至全文大括号切片
+    }
+  }
+
+  const start = reply.indexOf("{");
+  const end = reply.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return JSON.parse(reply.slice(start, end + 1));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * 从回复文本中提取并校验 JSON 对象
  * @param reply - 模型回复原文（可能包含代码围栏或前后说明）
  * @returns 已过滤的推演载荷
  * @throws Error 回复中不存在 JSON 对象或解析失败时抛出（由组件层报告）
  */
 export function parseExpansionReply(reply: string, context: ExpansionContext): ExpansionPayload {
-  const start = reply.indexOf("{");
-  const end = reply.lastIndexOf("}");
-  if (start < 0 || end <= start) throw new Error(TEXTS.expansion.errors.invalidReply);
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(reply.slice(start, end + 1));
-  } catch {
-    throw new Error(TEXTS.expansion.errors.invalidReply);
-  }
+  const parsed = extractJsonObject(reply);
+  if (parsed === undefined) throw new Error(TEXTS.expansion.errors.invalidReply);
   return sanitizeExpansionPayload(parsed, context);
 }
 

@@ -3,7 +3,7 @@
  * @description 插件入口：注册 `ask_author` 工具与 `/ask-author` 命令，并编排工具执行生命周期
  *
  * - 执行流程只做守卫与分支：信号已中止、非 TUI、模型构建失败、无题目、请求推演但无模型，之后进入交互界面
- * - 实时推演的模型调用只在本文件装配（`createExpansionRunner`），请求上下文与主对话同源
+ * - 实时推演的模型调用只在本文件装配（`createExpansionRuntime`），请求上下文与主对话同源；`pi-antigravity-bridge` 模型使用独立 ACP 通道避免与主对话驱动队列互斥
  * - 工具声明为 `model-only`，并标注只读、封闭世界
  */
 
@@ -20,6 +20,13 @@ import {
   createSuccessResult,
   type AskAuthorToolResult,
 } from "./domain/result.js";
+import {
+  AgyAcpExpansionClient,
+  createAntigravityExpansionClient,
+  formatSessionHistoryForAntigravity,
+  isAntigravityBridgeModel,
+  scrubSystemPromptForAntigravity,
+} from "./protocol/antigravity.js";
 import {
   buildExpansionUserMessage,
   expansionContext,
@@ -91,47 +98,75 @@ function buildSessionHistory(ctx: ExtensionToolContext) {
   return history;
 }
 
+/** 推演运行时句柄：执行函数与结束清理函数 */
+interface ExpansionRuntime {
+  readonly run: ExpansionRunner;
+  readonly dispose: () => void;
+}
+
 /**
- * 构建实时推演执行器：用当前会话模型为表单追加后续题目与选项
+ * 构建实时推演运行时：用当前会话模型为表单追加后续题目与选项
+ * `pi-antigravity-bridge` 模型走独立的零工具 ACP 子进程通道，其余模型走 `ctx.modelRegistry.complete`
  * @param ctx - 扩展上下文
  * @param onUsage - 用量回调（推演调用不计入主对话用量）
- * @returns 推演执行器；当前会话无模型时为 undefined
+ * @returns 推演运行时；当前会话无模型时为 undefined
  */
-function createExpansionRunner(
+function createExpansionRuntime(
   ctx: ExtensionToolContext,
   onUsage: (usage: ToolUsage) => void,
-): ExpansionRunner | undefined {
+): ExpansionRuntime | undefined {
   const model = ctx.model;
   if (!model) return undefined;
 
-  return async (request, signal) => {
-    const response = await ctx.modelRegistry.complete(
-      model,
-      {
-        // 推演协议接在主对话系统提示词之后，JSON 输出约束仍居末位
-        systemPrompt: `${ctx.getSystemPrompt()}\n\n${TEXTS.expansion.systemPrompt}`,
-        messages: [
-          ...buildSessionHistory(ctx),
-          {
-            role: "user",
-            content: [{ type: "text", text: buildExpansionUserMessage(request) }],
-            timestamp: Date.now(),
-          },
-        ],
+  if (isAntigravityBridgeModel(model)) {
+    const systemPrompt = `${ctx.getSystemPrompt()}\n\n${TEXTS.expansion.systemPrompt}`;
+    const client = createAntigravityExpansionClient(ctx, systemPrompt);
+    return {
+      run: async (request, signal) => {
+        const historyText = formatSessionHistoryForAntigravity(buildSessionHistory(ctx));
+        const { text, usage } = await client.complete({
+          historyText,
+          userMessage: buildExpansionUserMessage(request),
+          signal,
+        });
+        if (usage) onUsage(usage);
+        return parseExpansionReply(text, expansionContext(request.model.questions));
       },
-      // 会话标识是 provider 侧路由与提示缓存的依据：OpenCode 系 provider 缺它会被服务端拒绝
-      { signal, sessionId: ctx.sessionManager.getSessionId() },
-    );
-    if (response.usage) onUsage(response.usage);
-    if (response.stopReason === "aborted") throw new Error(TEXTS.expansion.errors.aborted);
-    if (response.stopReason === "error") {
-      throw new Error(response.errorMessage ?? TEXTS.expansion.errors.providerFailed);
-    }
-    const reply = response.content
-      .filter((part): part is { type: "text"; text: string } => part.type === "text")
-      .map((part) => part.text)
-      .join("\n");
-    return parseExpansionReply(reply, expansionContext(request.model.questions));
+      dispose: () => client.dispose(),
+    };
+  }
+
+  return {
+    run: async (request, signal) => {
+      const response = await ctx.modelRegistry.complete(
+        model,
+        {
+          // 推演协议接在主对话系统提示词之后，JSON 输出约束仍居末位
+          systemPrompt: `${ctx.getSystemPrompt()}\n\n${TEXTS.expansion.systemPrompt}`,
+          messages: [
+            ...buildSessionHistory(ctx),
+            {
+              role: "user",
+              content: [{ type: "text", text: buildExpansionUserMessage(request) }],
+              timestamp: Date.now(),
+            },
+          ],
+        },
+        // 会话标识是 provider 侧路由与提示缓存的依据：OpenCode 系 provider 缺它会被服务端拒绝
+        { signal, sessionId: ctx.sessionManager.getSessionId() },
+      );
+      if (response.usage) onUsage(response.usage);
+      if (response.stopReason === "aborted") throw new Error(TEXTS.expansion.errors.aborted);
+      if (response.stopReason === "error") {
+        throw new Error(response.errorMessage ?? TEXTS.expansion.errors.providerFailed);
+      }
+      const reply = response.content
+        .filter((part): part is { type: "text"; text: string } => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      return parseExpansionReply(reply, expansionContext(request.model.questions));
+    },
+    dispose: () => {},
   };
 }
 
@@ -221,8 +256,8 @@ export default function askAuthorExtension(pi: ExtensionAPI): void {
       const withUsage = (result: AskAuthorToolResult): AskAuthorToolResult =>
         expansionUsage ? { ...result, usage: expansionUsage } : result;
 
-      const expansionRunner = rawParams.expansion ? createExpansionRunner(ctx, accumulateUsage) : undefined;
-      if (rawParams.expansion && !expansionRunner) {
+      const expansionRuntime = rawParams.expansion ? createExpansionRuntime(ctx, accumulateUsage) : undefined;
+      if (rawParams.expansion && !expansionRuntime) {
         return createErrorResult(
           TEXTS.markdown.errorReasons.expansionUnavailable,
           TEXTS.markdown.errorGuidances.expansionUnavailable,
@@ -230,8 +265,8 @@ export default function askAuthorExtension(pi: ExtensionAPI): void {
           formContext(),
         );
       }
-      const expansion: ExpansionService | undefined = expansionRunner
-        ? { run: expansionRunner, guidance: rawParams.expansion?.guidance }
+      const expansion: ExpansionService | undefined = expansionRuntime
+        ? { run: expansionRuntime.run, guidance: rawParams.expansion?.guidance }
         : undefined;
 
       let comp: AskAuthorComponent | undefined;
@@ -264,6 +299,7 @@ export default function askAuthorExtension(pi: ExtensionAPI): void {
       } finally {
         // dispose() 幂等，宿主亦会卸载组件；此处仅兜住「组件工厂执行后、宿主接管前」的抛出错误路径
         comp?.dispose();
+        expansionRuntime?.dispose();
       }
     },
 
@@ -312,6 +348,20 @@ export {
   type RawParams,
 } from "./protocol/schema.js";
 export { sanitizeAskAuthorArgs, sanitizeExpansionPayload, type ExpansionContext } from "./protocol/sanitize.js";
+export {
+  ANTIGRAVITY_BRIDGE_API,
+  AgyAcpExpansionClient,
+  createAntigravityExpansionClient,
+  formatSessionHistoryForAntigravity,
+  isAntigravityBridgeModel,
+  scrubSystemPromptForAntigravity,
+  sweepStaleAcpHomes,
+  type AgyAcpClientOptions,
+  type AgyAcpPromptInput,
+  type AgyAcpPromptResult,
+  type BridgeModelLike,
+  type HistoryMessageLike,
+} from "./protocol/antigravity.js";
 export {
   buildExpansionUserMessage,
   expansionContext,

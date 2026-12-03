@@ -20,7 +20,7 @@ parent: ask-author-goal
 - **交互与视图**（`src/ui/`）：`component.ts` 持有键盘状态机、整屏帧缓存、在途推演的取消与 `dispose`；`rows.ts`、`question.ts`、`editor.ts`、`summary.ts` 四个视图模块只负责排版。
 - **小说高亮**（`src/novel/`）：`syntax.ts` 与 `markdown.ts` 把小说台词与心理旁白转换为携带语义哨兵的行内代码，配合定制 Markdown 主题着色。
 - **领域与结果**（`src/domain/`）：`model.ts` 是问卷语义状态的唯一持有者——归一化、显隐快照、作答状态、推演插入与撤回、答卷编译与封套文本；`result.ts` 与 `card.ts` 负责工具结果构造与会话回放卡片渲染。
-- **协议与边界**（`src/protocol/`）：`schema.ts` 声明入参，`sanitize.ts` 收敛不可信入参，`prompts.ts` 提供面向模型的英文协议文案，`expansion.ts` 组装推演请求并解析回复。
+- **协议与边界**（`src/protocol/`）：`schema.ts` 声明入参，`sanitize.ts` 收敛不可信入参，`prompts.ts` 提供面向模型的英文协议文案，`expansion.ts` 组装推演请求并解析回复，`antigravity.ts` 为 `pi-antigravity-bridge` 模型提供隔离 MCP 与零工具的独立 ACP 推演通道。
 - **基础资产与工具**（`src/core/`）：`layout.ts`（几何、图标、上限）、`format.ts`（视口与文本工具）、`i18n.ts` 与 `texts.ts`（语言资源装载与合并）、`theme.ts`（主题类型）。
 
 ## 模块依赖
@@ -31,7 +31,7 @@ graph TD
   interaction["交互 src/ui/component.ts"]
   views["视图 src/ui/rows / question / editor / summary"]
   novel["小说高亮 src/novel/syntax / markdown"]
-  expansion["推演 src/protocol/expansion.ts"]
+  expansion["推演 src/protocol/expansion / antigravity"]
   model["表单模型 src/domain/model.ts"]
   results["结果与卡片 src/domain/result / card"]
   contract["参数与协议 src/protocol/schema / sanitize / prompts"]
@@ -77,7 +77,7 @@ graph TD
 
 ## 关键决策
 
-- **推演在工具内部完成**：`ctx.ui.custom` 在作答期间独占终端界面，模型拿不到作者作答途中的控制权，后续题目只能在同一次工具调用内由扩展直接调用当前会话模型生成。推演请求与主对话同源：会话投影（压缩感知的消息序列）作历史，生效的系统提示词拼接推演协议，在途的 `ask_author` 调用以占位结果补齐。推演调用的用量累加后挂在工具结果的 `usage` 字段回传宿主。
+- **推演在工具内部完成**：`ctx.ui.custom` 在作答期间独占终端界面，模型拿不到作者作答途中的控制权，后续题目只能在同一次工具调用内由扩展直接调用当前会话模型生成。推演请求与主对话同源：会话投影（压缩感知的消息序列）作历史，生效的系统提示词拼接推演协议，在途的 `ask_author` 调用以占位结果补齐。普通模型走 `ctx.modelRegistry.complete`；当会话模型由 `pi-antigravity-bridge`（`api === "agy-bridge"`）提供时，推演经独立的零工具、空 MCP 的 `agy acp` 子进程执行，与主对话的串行驱动队列隔离，退出时销毁进程组并清理隔离目录。推演调用的用量累加后挂在工具结果的 `usage` 字段回传宿主。
 - **工具声明 `exposure: "model-only"`**：问卷是模型向作者提问的通道，嵌套调用会破坏独占界面；同时标注只读与封闭世界，供权限扩展判断。
 - **交互式界面的串行执行**：`executionMode: "sequential"`，多个表单不会同时挂载。
 - **不引入第三方依赖**：宿主的排版原语与 `typebox` 已覆盖需要，减少安装体积与版本冲突面。

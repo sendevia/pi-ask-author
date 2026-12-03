@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import enUS from "../lang/en_US.json" with { type: "json" };
 import jaJP from "../lang/ja_JP.json" with { type: "json" };
 import koKR from "../lang/ko_KR.json" with { type: "json" };
 import zhCN from "../lang/zh_CN.json" with { type: "json" };
 import {
   ACTIVE_LOCALE,
+  ANTIGRAVITY_BRIDGE_API,
   AdaptiveConditionError,
+  AgyAcpExpansionClient,
   AskAuthorFormModel,
   ICONS,
   MAX_OPTIONS,
@@ -14,12 +18,16 @@ import {
   askAuthorExtension,
   cleanOptional,
   detectLocale,
+  formatSessionHistoryForAntigravity,
+  isAntigravityBridgeModel,
   normalizeImeKey,
   padToVisibleWidth,
   parseExpansionReply,
   safeLine,
   sanitizeAskAuthorArgs,
   sanitizeExpansionPayload,
+  scrubSystemPromptForAntigravity,
+  sweepStaleAcpHomes,
 } from "../dist/index.js";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { initTheme } from "@earendil-works/pi-coding-agent";
@@ -2145,6 +2153,148 @@ const fakeTui = { terminal: { rows: 40 }, requestRender() {} };
     ctx,
   );
   assert.ok(!contentSplitRun.isError, `内容区分流程不应报错：${contentSplitRun.content[0]?.text ?? ""}`);
+}
+
+// 29. parseExpansionReply 优先解析代码围栏中的 JSON 对象，不被前文干扰大括号破坏
+{
+  const reply = [
+    '先说明一下，空结果示例为 {"questions":[]}，以下为正式推演：',
+    "```json",
+    '{"questions":[{"id":"q_fence","title":"围栏新题","options":[{"label":"方案一"},{"label":"方案二"}]}],"options":[]}',
+    "```",
+  ].join("\n");
+  const parsed = parseExpansionReply(reply, { questionIds: ["q1"], optionLabels: new Map([["q1", ["甲"]]]) });
+  assert.equal(parsed.questions.length, 1, "应提取代码围栏内的推演题目");
+  assert.equal(parsed.questions[0].id, "q_fence", "提取结果应匹配围栏内 JSON");
+}
+
+// 30. Antigravity 桥接识别、429 敏感行清洗与会话历史序列化
+{
+  assert.equal(isAntigravityBridgeModel({ api: ANTIGRAVITY_BRIDGE_API }), true, "agy-bridge 应被识别为桥接模型");
+  assert.equal(isAntigravityBridgeModel({ api: "openai-completions" }), false, "普通 HTTP 模型不应误判为桥接模型");
+  assert.equal(isAntigravityBridgeModel(undefined), false, "缺省模型不应误判为桥接模型");
+
+  const rawPrompt = [
+    "You are a coding assistant running inside pi, a coding agent harness.",
+    "- When asked about: extensions (docs/extensions.md), themes (docs/themes.md)",
+    "Keep noir narrative voice.",
+  ].join("\n");
+  const scrubbed = scrubSystemPromptForAntigravity(rawPrompt);
+  assert.ok(!scrubbed.includes("running inside pi, a coding agent harness"), "应替换触发 429 的开篇片段");
+  assert.ok(scrubbed.includes("running inside the pi coding agent harness"), "应保留等价语义表述");
+  assert.ok(!scrubbed.includes("- When asked about: extensions (docs/"), "应过滤触发 429 的文档索引行");
+  assert.ok(scrubbed.includes("Keep noir narrative voice."), "应保留项目规则正文");
+
+  const history = formatSessionHistoryForAntigravity(
+    [
+      { role: "user", content: [{ type: "text", text: "第一段背景设定" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "内部思考不应进入历史" },
+          { type: "text", text: "好的，准备询问作者。" },
+          { type: "toolCall", id: "c1", name: "ask_author", arguments: { formTitle: "开场" } },
+        ],
+      },
+      { role: "toolResult", toolName: "ask_author", isError: false, content: [{ type: "text", text: "正在作答" }] },
+    ],
+    500,
+  );
+  assert.ok(history.includes("第一段背景设定"), "会话历史应保留用户消息");
+  assert.ok(!history.includes("内部思考不应进入历史"), "会话历史应跳过思考块");
+  assert.ok(history.includes("[ToolCall ask_author:"), "会话历史应保留工具调用摘要");
+  assert.ok(history.includes("[ToolResult:ask_author]"), "会话历史应保留工具结果");
+
+  const capped = formatSessionHistoryForAntigravity(
+    [
+      { role: "user", content: "旧消息".repeat(100) },
+      { role: "user", content: "最新关键决定" },
+    ],
+    80,
+  );
+  assert.ok(capped.includes("最新关键决定"), "超出预算时应优先保留最新对话消息");
+}
+
+// 31. AgyAcpExpansionClient 独立子进程全流程：隔离目录、进程复用、用量映射、取消中止与资源清理
+{
+  const stagingRoot = path.resolve(".audit/test-acp-homes");
+  fs.rmSync(stagingRoot, { recursive: true, force: true });
+  // 放置一个已退出进程号的遗留目录，验证自动清扫
+  const staleDir = path.join(stagingRoot, "ask-author-acp-999999-stale");
+  fs.mkdirSync(staleDir, { recursive: true });
+  sweepStaleAcpHomes(stagingRoot);
+  assert.equal(fs.existsSync(staleDir), false, "应自动清扫已退出进程遗留的隔离目录");
+
+  const stubPath = path.resolve("test/acp-stub.mjs");
+  const client = new AgyAcpExpansionClient({
+    cwd: process.cwd(),
+    model: { id: "gemini-4-hydrogen", name: "gemini-4-hydrogen", api: ANTIGRAVITY_BRIDGE_API, provider: "antigravity" },
+    thinkingLevel: "medium",
+    systemPrompt: [
+      "You are a coding assistant running inside pi, a coding agent harness.",
+      "- When asked about: extensions (docs/extensions.md)",
+      TEXTS.expansion.systemPrompt,
+    ].join("\n"),
+    binary: process.execPath,
+    binaryArgs: [stubPath],
+    stagingRoot,
+    controlTimeoutMs: 5_000,
+    promptTimeoutMs: 5_000,
+  });
+
+  try {
+    const res1 = await client.complete({
+      historyText: "[User]\n雨夜上海码头",
+      userMessage: "Extend round 1",
+      signal: new AbortController().signal,
+    });
+    const parsed1 = parseExpansionReply(res1.text, { questionIds: ["q1"], optionLabels: new Map() });
+    assert.equal(parsed1.questions.length, 1, "首次推演应返回解析后的题目");
+    assert.equal(parsed1.questions[0].id, "gen_1", "首次会话序号应为 1");
+    assert.equal(parsed1.questions[0].title, "来自 gemini-4-hydrogen/medium", "应按会话模型与思考等级配置");
+    assert.equal(
+      parsed1.questions[0].description,
+      "mcp=0;hasHistory=true;scrubbed=true",
+      "隔离目录应配置空 MCP、传递会话历史并完成 429 清洗",
+    );
+    assert.equal(res1.usage?.input, 120, "应映射输入用量");
+    assert.equal(res1.usage?.output, 45, "应映射输出用量");
+    assert.equal(res1.usage?.reasoning, 15, "应映射思考用量");
+
+    // 第二次推演应在同一子进程内创建 sess-2
+    const res2 = await client.complete({
+      historyText: "[User]\n雨夜上海码头",
+      userMessage: "Extend round 2",
+      signal: new AbortController().signal,
+    });
+    const parsed2 = parseExpansionReply(res2.text, { questionIds: ["q1"], optionLabels: new Map() });
+    assert.equal(parsed2.questions[0].id, "gen_2", "同表单二次推演应复用同一 ACP 子进程并新建干净会话");
+
+    // 中途取消应立刻中止并销毁子进程，随后再次推演可自动重启恢复
+    const abortCtrl = new AbortController();
+    const pendingAbort = client.complete({
+      historyText: "",
+      userMessage: "__HANG_FOR_ABORT__",
+      signal: abortCtrl.signal,
+    });
+    setTimeout(() => abortCtrl.abort(), 40);
+    await assert.rejects(pendingAbort, (err) => err?.message === TEXTS.expansion.errors.aborted, "取消信号应中止在途推演");
+
+    const res3 = await client.complete({
+      historyText: "[User]\n雨夜重连",
+      userMessage: "Extend round 3",
+      signal: new AbortController().signal,
+    });
+    const parsed3 = parseExpansionReply(res3.text, { questionIds: ["q1"], optionLabels: new Map() });
+    assert.equal(parsed3.questions[0].id, "gen_1", "取消销毁后再次推演应重启干净进程");
+  } finally {
+    client.dispose();
+    // 等待子进程退出事件触发后确认隔离目录清空
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const remaining = fs.existsSync(stagingRoot) ? fs.readdirSync(stagingRoot) : [];
+    assert.equal(remaining.length, 0, `dispose 后应彻底清理隔离目录，残留：${remaining.join(", ")}`);
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
 }
 
 console.log("全部功能自检顺利通过。");
