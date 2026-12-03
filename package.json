@@ -35,8 +35,8 @@
     "test:compose": "node test/compose.test.mjs"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.6.1",
-    "@earendil-works/pi-tui": "^1.6.1",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
     "esbuild": "^0.28.2",
     "terser": "^5.51.4",
     "typebox": "^1.4.7",
